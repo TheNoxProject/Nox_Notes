@@ -39,48 +39,51 @@ jobs:
 
       - name: Compile Nox Notes Web Bundle (static SPA)
         run: |
+          set -e
           mkdir -p web-src offline-app/app/src/main/assets
-          export ASSETS_OUT="$GITHUB_WORKSPACE/offline-app/app/src/main/assets"
 
           ZIP_FILE=""
-          for z in ./*.zip; do
-            if unzip -p "$z" '*vite.config.ts' 2>/dev/null | grep -q "BUILD_TARGET"; then
-              ZIP_FILE="$z"
-              break
-            fi
-          done
+          if [ -f "nox-notes-source.zip" ]; then
+            ZIP_FILE="nox-notes-source.zip"
+          else
+            for z in $(ls -t *.zip 2>/dev/null); do
+              if unzip -p "$z" '*vite.config.ts' 2>/dev/null | grep -q BUILD_TARGET; then
+                ZIP_FILE="$z"
+                break
+              fi
+            done
+          fi
           if [ -z "$ZIP_FILE" ]; then
-            echo "ERROR: no zip with BUILD_TARGET=apk support found in repo root."
-            ls -la
+            echo "ERROR: No source zip found in the repo root (expected nox-notes-source.zip)."
             exit 1
           fi
-          echo "Using ZIP: $ZIP_FILE"
+          echo "Using source zip: $ZIP_FILE"
           unzip -q "$ZIP_FILE" -d web-src
 
-          PKG_PATH=$(find web-src -maxdepth 3 -name "package.json" -not -path "*/node_modules/*" | awk '{print length($0) " " $0}' | sort -n | head -n 1 | cut -d' ' -f2-)
+          PKG_PATH=$(find web-src -maxdepth 3 -name package.json -not -path "*/node_modules/*" | awk '{ print length, $0 }' | sort -n | head -n 1 | cut -d" " -f2-)
           if [ -z "$PKG_PATH" ]; then
-            echo "ERROR: package.json not found in zip!"
+            echo "ERROR: package.json not found in the source zip."
             exit 1
           fi
           APP_DIR=$(dirname "$PKG_PATH")
-          echo "Building from: $APP_DIR"
+          echo "Building Nox Notes from: $APP_DIR"
           cd "$APP_DIR"
 
           bun install || npm install --legacy-peer-deps
+          BUILD_TARGET=apk ./node_modules/.bin/vite build
 
-          export BUILD_TARGET=apk
-          ./node_modules/.bin/vite build
-
-          ls -la dist/client
           if [ ! -f dist/client/index.html ]; then
-            echo "ERROR: dist/client/index.html missing - BUILD_TARGET=apk build did not produce a static page."
+            echo "ERROR: dist/client/index.html was not produced."
+            ls -la dist dist/client 2>/dev/null || true
             exit 1
           fi
+          cp -r dist/client/. "$GITHUB_WORKSPACE/offline-app/app/src/main/assets/"
 
-          cp -r dist/client/. "$ASSETS_OUT/"
-          rm -f "$ASSETS_OUT"/sw.js "$ASSETS_OUT"/workbox-*.js "$ASSETS_OUT"/registerSW.js "$ASSETS_OUT"/_headers "$ASSETS_OUT"/_redirects
+          cd "$GITHUB_WORKSPACE/offline-app/app/src/main/assets"
+          rm -rf sw.js workbox-*.js registerSW.js _headers _redirects
+          grep -q "<html" index.html
           echo "Assets root:"
-          ls "$ASSETS_OUT"
+          ls -la
 
       - name: Prepare signing keys
         env:
@@ -119,14 +122,20 @@ jobs:
 
       - name: Create Nox Notes Offline Android Project
         run: |
+          set -e
+          mkdir -p offline-app
+          cd offline-app
+          gradle wrapper --gradle-version 8.7 --no-daemon
           cd "$GITHUB_WORKSPACE"
+
           mkdir -p offline-app/app/src/main/java/com/priyamrai/noxnotes
           mkdir -p offline-app/app/src/main/res/values
           mkdir -p offline-app/app/src/main/res/xml
           mkdir -p offline-app/app/src/main/res/drawable
 
-          cat > "$GITHUB_WORKSPACE/icon.py" << 'PYEOF'
+          python3 - << 'PYEOF'
           import struct, zlib
+
           w, h = 192, 192
           raw = bytearray()
           for y in range(h):
@@ -137,15 +146,19 @@ jobs:
                       raw.extend((235, 235, 235, 255))
                   else:
                       raw.extend((0, 0, 0, 255))
+
           def chunk(tag, data):
               return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xffffffff)
-          png = (b"\x89PNG\r\n\x1a\n"
-                 + chunk(b"IHDR", struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0))
-                 + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
-                 + chunk(b"IEND", b""))
-          open("offline-app/app/src/main/res/drawable/ic_launcher.png", "wb").write(png)
+
+          png = (
+              b"\x89PNG\r\n\x1a\n"
+              + chunk(b"IHDR", struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0))
+              + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+              + chunk(b"IEND", b"")
+          )
+          with open("offline-app/app/src/main/res/drawable/ic_launcher.png", "wb") as f:
+              f.write(png)
           PYEOF
-          python3 "$GITHUB_WORKSPACE/icon.py"
 
           cat > offline-app/gradle.properties << 'EOF'
           org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
@@ -224,10 +237,6 @@ jobs:
           cat > offline-app/app/src/main/res/values/strings.xml << 'EOF'
           <resources>
             <string name="app_name">Nox Notes</string>
-            <string name="shortcut_export">Export</string>
-            <string name="shortcut_export_long">Export notes backup</string>
-            <string name="shortcut_import">Import</string>
-            <string name="shortcut_import_long">Import notes backup</string>
           </resources>
           EOF
 
@@ -248,34 +257,6 @@ jobs:
           </network-security-config>
           EOF
 
-          cat > offline-app/app/src/main/res/xml/shortcuts.xml << 'EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
-            <shortcut
-              android:shortcutId="export_notes"
-              android:enabled="true"
-              android:icon="@drawable/ic_launcher"
-              android:shortcutShortLabel="@string/shortcut_export"
-              android:shortcutLongLabel="@string/shortcut_export_long">
-              <intent
-                android:action="com.priyamrai.noxnotes.EXPORT"
-                android:targetPackage="com.priyamrai.noxnotes"
-                android:targetClass="com.priyamrai.noxnotes.MainActivity" />
-            </shortcut>
-            <shortcut
-              android:shortcutId="import_notes"
-              android:enabled="true"
-              android:icon="@drawable/ic_launcher"
-              android:shortcutShortLabel="@string/shortcut_import"
-              android:shortcutLongLabel="@string/shortcut_import_long">
-              <intent
-                android:action="com.priyamrai.noxnotes.IMPORT"
-                android:targetPackage="com.priyamrai.noxnotes"
-                android:targetClass="com.priyamrai.noxnotes.MainActivity" />
-            </shortcut>
-          </shortcuts>
-          EOF
-
           cat > offline-app/app/src/main/AndroidManifest.xml << 'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
@@ -289,16 +270,12 @@ jobs:
               <activity
                 android:name=".MainActivity"
                 android:exported="true"
-                android:launchMode="singleTask"
                 android:windowSoftInputMode="adjustResize"
                 android:configChanges="orientation|screenSize|keyboardHidden">
                 <intent-filter>
                   <action android:name="android.intent.action.MAIN" />
                   <category android:name="android.intent.category.LAUNCHER" />
                 </intent-filter>
-                <meta-data
-                  android:name="android.app.shortcuts"
-                  android:resource="@xml/shortcuts" />
               </activity>
             </application>
           </manifest>
@@ -307,277 +284,90 @@ jobs:
           cat > offline-app/app/src/main/java/com/priyamrai/noxnotes/MainActivity.java << 'EOF'
           package com.priyamrai.noxnotes;
 
-          import android.content.DialogInterface;
           import android.content.Intent;
           import android.graphics.Color;
           import android.net.Uri;
           import android.os.Bundle;
           import android.view.ViewGroup;
-          import android.webkit.ValueCallback;
+          import android.webkit.JavascriptInterface;
           import android.webkit.WebChromeClient;
           import android.webkit.WebResourceRequest;
           import android.webkit.WebResourceResponse;
           import android.webkit.WebSettings;
           import android.webkit.WebView;
-          import android.widget.Toast;
-          import androidx.appcompat.app.AlertDialog;
           import androidx.appcompat.app.AppCompatActivity;
           import androidx.webkit.WebViewAssetLoader;
           import androidx.webkit.WebViewClientCompat;
-          import java.io.ByteArrayInputStream;
           import java.io.ByteArrayOutputStream;
           import java.io.InputStream;
           import java.io.OutputStream;
-          import java.text.SimpleDateFormat;
-          import java.util.Date;
-          import java.util.HashMap;
-          import java.util.Iterator;
-          import java.util.Locale;
+          import java.nio.charset.StandardCharsets;
           import org.json.JSONObject;
-          import org.json.JSONTokener;
 
           public class MainActivity extends AppCompatActivity {
             private static final String HOST = "appassets.androidplatform.net";
             private static final String BASE = "https://" + HOST;
-            private static final String STORAGE_KEY = "dark-notes:v1";
-            private static final String ACTION_EXPORT = "com.priyamrai.noxnotes.EXPORT";
-            private static final String ACTION_IMPORT = "com.priyamrai.noxnotes.IMPORT";
-            private static final int REQ_EXPORT = 1001;
-            private static final int REQ_IMPORT = 1002;
+            private static final int REQ_SAVE = 4101;
+            private static final int REQ_PICK = 4102;
 
             private WebView webView;
-            private boolean pageLoaded = false;
-            private String pendingAction = null;
-            private String exportJson = null;
+            private String pendingSaveText;
 
-            private interface Callback {
-              void done(String json);
-            }
+            // Called from JavaScript as window.NoxNative.*
+            public class NoxBridge {
+              @JavascriptInterface
+              public void saveFile(final String filename, final String mime, final String text) {
+                runOnUiThread(new Runnable() {
+                  @Override
+                  public void run() {
+                    try {
+                      pendingSaveText = text;
+                      Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                      i.addCategory(Intent.CATEGORY_OPENABLE);
+                      i.setType(mime == null || mime.isEmpty() ? "application/json" : mime);
+                      i.putExtra(Intent.EXTRA_TITLE, filename);
+                      startActivityForResult(i, REQ_SAVE);
+                    } catch (Exception e) {
+                      pendingSaveText = null;
+                      callJs("window.__noxSaveResult && window.__noxSaveResult(false)");
+                    }
+                  }
+                });
+              }
 
-            private void toast(String message) {
-              Toast.makeText(this, message, Toast.LENGTH_LONG).show();
-            }
-
-            private static JSONObject parseObject(String json) {
-              try {
-                return new JSONObject(json);
-              } catch (Exception e) {
-                return new JSONObject();
+              @JavascriptInterface
+              public void pickFile() {
+                runOnUiThread(new Runnable() {
+                  @Override
+                  public void run() {
+                    try {
+                      Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                      i.addCategory(Intent.CATEGORY_OPENABLE);
+                      i.setType("*/*");
+                      startActivityForResult(i, REQ_PICK);
+                    } catch (Exception e) {
+                      callJs("window.__noxFilePicked && window.__noxFilePicked(null)");
+                    }
+                  }
+                });
               }
             }
 
-            private void readNotes(final Callback cb) {
-              webView.evaluateJavascript(
-                  "(function(){try{return window.localStorage.getItem('" + STORAGE_KEY + "')||'{}';}catch(e){return '{}';}})()",
-                  new ValueCallback<String>() {
-                    @Override
-                    public void onReceiveValue(String v) {
-                      String json = "{}";
-                      try {
-                        Object o = new JSONTokener(v).nextValue();
-                        if (o instanceof String) json = (String) o;
-                      } catch (Exception e) {
-                        json = "{}";
-                      }
-                      cb.done(json);
-                    }
-                  });
-            }
-
-            private void writeNotes(JSONObject notes, final int importedCount) {
-              String js = "(function(){try{window.localStorage.setItem('" + STORAGE_KEY + "',"
-                  + JSONObject.quote(notes.toString()) + ");return 'ok';}catch(e){return 'err';}})()";
-              webView.evaluateJavascript(js, new ValueCallback<String>() {
+            private void callJs(final String js) {
+              runOnUiThread(new Runnable() {
                 @Override
-                public void onReceiveValue(String v) {
-                  if ("\"ok\"".equals(v)) {
-                    toast("Imported " + importedCount + " notes");
-                    webView.loadUrl(BASE + "/");
-                  } else {
-                    toast("Import failed");
-                  }
+                public void run() {
+                  if (webView != null) webView.evaluateJavascript(js, null);
                 }
               });
-            }
-
-            private String readUri(Uri uri) throws Exception {
-              InputStream is = getContentResolver().openInputStream(uri);
-              ByteArrayOutputStream bos = new ByteArrayOutputStream();
-              byte[] buf = new byte[8192];
-              int n;
-              int total = 0;
-              while ((n = is.read(buf)) > 0) {
-                total += n;
-                if (total > 5 * 1024 * 1024) throw new Exception("file too large");
-                bos.write(buf, 0, n);
-              }
-              is.close();
-              return bos.toString("UTF-8");
-            }
-
-            private JSONObject parseBackup(Uri uri) throws Exception {
-              String text = readUri(uri).trim();
-              if (text.startsWith("\uFEFF")) text = text.substring(1);
-              JSONObject root = new JSONObject(text);
-              JSONObject src = root.optJSONObject("notes");
-              if (src == null) src = root;
-              JSONObject clean = new JSONObject();
-              Iterator<String> it = src.keys();
-              while (it.hasNext()) {
-                String k = it.next();
-                Object v = src.get(k);
-                if (v instanceof String) clean.put(k, v);
-              }
-              return clean;
-            }
-
-            private void handleIntent(Intent intent) {
-              if (intent == null) return;
-              String a = intent.getAction();
-              if (ACTION_EXPORT.equals(a) || ACTION_IMPORT.equals(a)) {
-                pendingAction = a;
-                intent.setAction(null);
-                if (pageLoaded) runPending();
-              }
-            }
-
-            private void runPending() {
-              String a = pendingAction;
-              pendingAction = null;
-              if (ACTION_EXPORT.equals(a)) startExport();
-              else if (ACTION_IMPORT.equals(a)) startImport();
-            }
-
-            private void startExport() {
-              readNotes(new Callback() {
-                @Override
-                public void done(String json) {
-                  JSONObject notes = parseObject(json);
-                  if (notes.length() == 0) {
-                    toast("No notes to export");
-                    return;
-                  }
-                  try {
-                    JSONObject wrap = new JSONObject();
-                    wrap.put("app", "nox-notes");
-                    wrap.put("version", 1);
-                    wrap.put("exportedAt", new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).format(new Date()));
-                    wrap.put("notes", notes);
-                    exportJson = wrap.toString(2);
-                  } catch (Exception e) {
-                    toast("Export failed");
-                    return;
-                  }
-                  Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
-                  i.addCategory(Intent.CATEGORY_OPENABLE);
-                  i.setType("application/json");
-                  i.putExtra(Intent.EXTRA_TITLE,
-                      "nox-notes-backup-" + new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date()) + ".json");
-                  startActivityForResult(i, REQ_EXPORT);
-                }
-              });
-            }
-
-            private void startImport() {
-              Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-              i.addCategory(Intent.CATEGORY_OPENABLE);
-              i.setType("*/*");
-              startActivityForResult(i, REQ_IMPORT);
-            }
-
-            private void confirmImport(Uri uri) {
-              JSONObject parsed = null;
-              try {
-                parsed = parseBackup(uri);
-              } catch (Exception e) {
-                parsed = null;
-              }
-              if (parsed == null || parsed.length() == 0) {
-                toast("No notes found in that file");
-                return;
-              }
-              final JSONObject incoming = parsed;
-              new AlertDialog.Builder(this)
-                  .setTitle("Import " + incoming.length() + " notes?")
-                  .setMessage("Merge keeps your current notes and adds the imported ones (imported wins on the same date). Replace deletes all current notes first.")
-                  .setPositiveButton("Merge", new DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(DialogInterface d, int which) {
-                      applyImport(incoming, true);
-                    }
-                  })
-                  .setNegativeButton("Replace", new DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(DialogInterface d, int which) {
-                      applyImport(incoming, false);
-                    }
-                  })
-                  .setNeutralButton("Cancel", null)
-                  .show();
-            }
-
-            private void applyImport(final JSONObject incoming, boolean merge) {
-              if (!merge) {
-                writeNotes(incoming, incoming.length());
-                return;
-              }
-              readNotes(new Callback() {
-                @Override
-                public void done(String json) {
-                  JSONObject current = parseObject(json);
-                  try {
-                    Iterator<String> it = incoming.keys();
-                    while (it.hasNext()) {
-                      String k = it.next();
-                      current.put(k, incoming.get(k));
-                    }
-                  } catch (Exception e) {
-                    toast("Import failed");
-                    return;
-                  }
-                  writeNotes(current, incoming.length());
-                }
-              });
-            }
-
-            @Override
-            protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-              super.onActivityResult(requestCode, resultCode, data);
-              if (resultCode != RESULT_OK || data == null || data.getData() == null) {
-                exportJson = null;
-                return;
-              }
-              Uri uri = data.getData();
-              if (requestCode == REQ_EXPORT) {
-                try {
-                  OutputStream os = getContentResolver().openOutputStream(uri, "wt");
-                  os.write(exportJson.getBytes("UTF-8"));
-                  os.close();
-                  toast("Backup saved");
-                } catch (Exception e) {
-                  toast("Could not save backup");
-                }
-                exportJson = null;
-              } else if (requestCode == REQ_IMPORT) {
-                confirmImport(uri);
-              }
-            }
-
-            @Override
-            protected void onNewIntent(Intent intent) {
-              super.onNewIntent(intent);
-              setIntent(intent);
-              handleIntent(intent);
             }
 
             @Override
             protected void onCreate(Bundle savedInstanceState) {
               super.onCreate(savedInstanceState);
-
               webView = new WebView(this);
               webView.setLayoutParams(new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
               webView.setBackgroundColor(Color.BLACK);
-
               WebSettings settings = webView.getSettings();
               settings.setJavaScriptEnabled(true);
               settings.setDomStorageEnabled(true);
@@ -590,44 +380,87 @@ jobs:
                   .addPathHandler("/", new WebViewAssetLoader.AssetsPathHandler(this))
                   .build();
 
+              webView.addJavascriptInterface(new NoxBridge(), "NoxNative");
               webView.setWebChromeClient(new WebChromeClient());
               webView.setWebViewClient(new WebViewClientCompat() {
                 @Override
                 public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                   Uri url = request.getUrl();
-                  if (HOST.equals(url.getHost())) {
-                    String path = url.getPath();
-                    if (path == null || path.isEmpty() || path.equals("/") || !path.contains(".")) {
-                      if (path != null && (path.startsWith("/_") || path.startsWith("/api/"))) {
-                        return new WebResourceResponse("text/plain", "UTF-8", 404, "Not Found",
-                            new HashMap<String, String>(), new ByteArrayInputStream(new byte[0]));
-                      }
-                      return assetLoader.shouldInterceptRequest(Uri.parse(BASE + "/index.html"));
-                    }
+                  if (!HOST.equals(url.getHost())) return null;
+                  String path = url.getPath();
+                  boolean isRoute = path == null || path.isEmpty() || "/".equals(path)
+                      || (!path.contains(".") && !path.startsWith("/_") && !path.startsWith("/api/"));
+                  if (isRoute) {
+                    return assetLoader.shouldInterceptRequest(Uri.parse(BASE + "/index.html"));
                   }
                   return assetLoader.shouldInterceptRequest(url);
                 }
-
-                @Override
-                public void onPageFinished(WebView view, String url) {
-                  pageLoaded = true;
-                  if (pendingAction != null) runPending();
-                }
               });
-
               setContentView(webView);
               webView.loadUrl(BASE + "/");
-
-              if (savedInstanceState == null) handleIntent(getIntent());
             }
 
             @Override
-            public void onBackPressed() {
-              if (webView != null && webView.canGoBack()) {
-                webView.goBack();
-              } else {
-                super.onBackPressed();
+            protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+              super.onActivityResult(requestCode, resultCode, data);
+              if (requestCode == REQ_SAVE) {
+                boolean ok = false;
+                if (resultCode == RESULT_OK && data != null && data.getData() != null && pendingSaveText != null) {
+                  try {
+                    OutputStream out = getContentResolver().openOutputStream(data.getData(), "wt");
+                    if (out != null) {
+                      out.write(pendingSaveText.getBytes(StandardCharsets.UTF_8));
+                      out.close();
+                      ok = true;
+                    }
+                  } catch (Exception e) {
+                    ok = false;
+                  }
+                }
+                pendingSaveText = null;
+                callJs("window.__noxSaveResult && window.__noxSaveResult(" + ok + ")");
+              } else if (requestCode == REQ_PICK) {
+                String js = "window.__noxFilePicked && window.__noxFilePicked(null)";
+                if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                  try {
+                    InputStream in = getContentResolver().openInputStream(data.getData());
+                    if (in != null) {
+                      ByteArrayOutputStream buf = new ByteArrayOutputStream();
+                      byte[] chunk = new byte[8192];
+                      int n;
+                      while ((n = in.read(chunk)) > 0) buf.write(chunk, 0, n);
+                      in.close();
+                      String text = new String(buf.toByteArray(), StandardCharsets.UTF_8);
+                      js = "window.__noxFilePicked && window.__noxFilePicked(" + JSONObject.quote(text) + ")";
+                    }
+                  } catch (Exception e) {
+                    // fall through: report no file
+                  }
+                }
+                callJs(js);
               }
+            }
+
+            // Back: overlays in the web app first, then web history, then close the app.
+            @Override
+            public void onBackPressed() {
+              if (webView == null) {
+                finish();
+                return;
+              }
+              webView.evaluateJavascript(
+                  "(function(){try{return window.__noxBack ? window.__noxBack() : false;}catch(e){return false;}})()",
+                  new android.webkit.ValueCallback<String>() {
+                    @Override
+                    public void onReceiveValue(String value) {
+                      if ("true".equals(value)) return;
+                      if (webView.canGoBack()) {
+                        webView.goBack();
+                      } else {
+                        finish();
+                      }
+                    }
+                  });
             }
           }
           EOF
@@ -637,7 +470,7 @@ jobs:
           RUN_NUMBER: ${{ github.run_number }}
         run: |
           cd offline-app
-          gradle assembleRelease --no-daemon --stacktrace
+          ./gradlew assembleRelease --no-daemon
 
       - name: Package Nox Notes APK
         run: |
@@ -648,4 +481,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: NoxNotes-APK
-          path: release-bundle/
+          path: release-bundle/NoxNotes.apk
