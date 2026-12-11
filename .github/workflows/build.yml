@@ -124,6 +124,7 @@ jobs:
         run: |
           set -e
           mkdir -p offline-app
+          printf '%s\n' 'rootProject.name = "NoxNotes"' "include ':app'" > offline-app/settings.gradle
           cd offline-app
           gradle wrapper --gradle-version 8.7 --no-daemon
           cd "$GITHUB_WORKSPACE"
