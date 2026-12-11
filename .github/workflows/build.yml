@@ -232,6 +232,7 @@ jobs:
           dependencies {
             implementation 'androidx.appcompat:appcompat:1.6.1'
             implementation 'androidx.webkit:webkit:1.10.0'
+            implementation 'androidx.biometric:biometric:1.1.0'
           }
           EOF
 
@@ -296,6 +297,10 @@ jobs:
           import android.webkit.WebResourceResponse;
           import android.webkit.WebSettings;
           import android.webkit.WebView;
+          import android.view.WindowManager;
+          import androidx.biometric.BiometricManager;
+          import androidx.biometric.BiometricPrompt;
+          import androidx.core.content.ContextCompat;
           import androidx.appcompat.app.AppCompatActivity;
           import androidx.webkit.WebViewAssetLoader;
           import androidx.webkit.WebViewClientCompat;
@@ -313,6 +318,9 @@ jobs:
 
             private WebView webView;
             private String pendingSaveText;
+            private BiometricPrompt biometricPrompt;
+            private static final int AUTHENTICATORS =
+                BiometricManager.Authenticators.BIOMETRIC_WEAK | BiometricManager.Authenticators.DEVICE_CREDENTIAL;
 
             // Called from JavaScript as window.NoxNative.*
             public class NoxBridge {
@@ -352,6 +360,63 @@ jobs:
                   }
                 });
               }
+
+              @JavascriptInterface
+              public boolean canAuthenticate() {
+                try {
+                  return BiometricManager.from(MainActivity.this).canAuthenticate(AUTHENTICATORS)
+                      == BiometricManager.BIOMETRIC_SUCCESS;
+                } catch (Exception e) {
+                  return false;
+                }
+              }
+
+              @JavascriptInterface
+              public void authenticate(final String title) {
+                runOnUiThread(new Runnable() {
+                  @Override
+                  public void run() {
+                    try {
+                      if (BiometricManager.from(MainActivity.this).canAuthenticate(AUTHENTICATORS)
+                          != BiometricManager.BIOMETRIC_SUCCESS) {
+                        callJs("window.__noxAuthResult && window.__noxAuthResult('unavailable')");
+                        return;
+                      }
+                      BiometricPrompt.PromptInfo info = new BiometricPrompt.PromptInfo.Builder()
+                          .setTitle(title == null || title.isEmpty() ? "Unlock" : title)
+                          .setAllowedAuthenticators(AUTHENTICATORS)
+                          .build();
+                      biometricPrompt.authenticate(info);
+                    } catch (Exception e) {
+                      callJs("window.__noxAuthResult && window.__noxAuthResult('cancel')");
+                    }
+                  }
+                });
+              }
+
+              @JavascriptInterface
+              public void setSecure(final boolean on) {
+                runOnUiThread(new Runnable() {
+                  @Override
+                  public void run() {
+                    if (on) {
+                      getWindow().setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE);
+                    } else {
+                      getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+                    }
+                  }
+                });
+              }
+
+              @JavascriptInterface
+              public void finishApp() {
+                runOnUiThread(new Runnable() {
+                  @Override
+                  public void run() {
+                    finish();
+                  }
+                });
+              }
             }
 
             private void callJs(final String js) {
@@ -366,6 +431,22 @@ jobs:
             @Override
             protected void onCreate(Bundle savedInstanceState) {
               super.onCreate(savedInstanceState);
+              biometricPrompt = new BiometricPrompt(this, ContextCompat.getMainExecutor(this),
+                  new BiometricPrompt.AuthenticationCallback() {
+                    @Override
+                    public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result) {
+                      callJs("window.__noxAuthResult && window.__noxAuthResult('ok')");
+                    }
+
+                    @Override
+                    public void onAuthenticationError(int errorCode, CharSequence errString) {
+                      boolean unavailable = errorCode == BiometricPrompt.ERROR_HW_NOT_PRESENT
+                          || errorCode == BiometricPrompt.ERROR_HW_UNAVAILABLE
+                          || errorCode == BiometricPrompt.ERROR_NO_BIOMETRICS
+                          || errorCode == BiometricPrompt.ERROR_NO_DEVICE_CREDENTIAL;
+                      callJs("window.__noxAuthResult && window.__noxAuthResult('" + (unavailable ? "unavailable" : "cancel") + "')");
+                    }
+                  });
               webView = new WebView(this);
               webView.setLayoutParams(new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
               webView.setBackgroundColor(Color.BLACK);
